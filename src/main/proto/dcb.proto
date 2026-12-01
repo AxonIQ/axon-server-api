@@ -70,7 +70,7 @@ service DcbSnapshotStore {
   /* Gets the latest snapshot based on the request from the snapshot store. */
   rpc GetLast (GetLastSnapshotRequest) returns (GetLastSnapshotResponse);
 
-  /* Gets the latest snapshot stored under the first of several candidates that yields an acceptable-version match,
+  /* Gets the latest snapshot stored under the first of several queries that yields an acceptable-version match,
   optionally falling back to the snapshot Axon Framework 4 stored for a given aggregate identifier.
 
   Unlike GetLast, this RPC normalises what it returns: a snapshot found through the legacy fallback is reported
@@ -285,41 +285,29 @@ matching the given criteria (a provided list of criterions) will be present in t
 the HEAD of the event store. */
 message SourceWithSnapshotRequest {
 
-  /* The candidates to look up the latest snapshot under, tried strictly in the given order - the server exhausts
-  all entries under a candidate's key looking for one whose version is in its acceptable_version set before moving
-  to the next candidate. This is not a parallel/fan-out lookup, and a later candidate is never preferred over an
+  /* The queries to look up the latest snapshot under, tried strictly in the given order - the server exhausts
+  all entries under a query's key looking for one whose version is in its acceptable_version set before moving
+  to the next query. This is not a parallel/fan-out lookup, and a later query is never preferred over an
   earlier one, even if the earlier one's match is a less-preferred version. The first snapshot found is emitted as
   the first response, and events are sourced starting at that snapshot's own sequence, inclusive. If no snapshot is
-  found under any candidate, or if no candidate is given at all, events are sourced from the beginning.
+  found under any query, or if no query is given at all, events are sourced from the beginning.
 
-  Multiple candidates exist to let a caller look up a snapshot that may have been stored under a previous naming
+  Multiple queries exist to let a caller look up a snapshot that may have been stored under a previous naming
   scheme (e.g. after an entity type was renamed), or in a previous payload version it can still make use of (e.g.
-  by upcasting), without a separate round trip per candidate. The server does not validate any relationship between
-  a candidate's key and the provided criteria. It is the caller's responsibility to ensure a snapshot key and the
+  by upcasting), without a separate round trip per query. The server does not validate any relationship between
+  a query's key and the provided criteria. It is the caller's responsibility to ensure a snapshot key and the
   criteria refer to the same entity, so that the snapshot represents a state that can be correctly evolved by
   applying the sourced events. */
-  repeated SnapshotCandidate candidate = 1;
+  repeated SnapshotQuery query = 1;
 
   /* The criteria consisting of the list of criterions. If at least one of these criterions is met,
   the criteria is met. */
   repeated Criterion criterion = 2;
 
-  /* When set, and no snapshot was found under any candidate, the server additionally looks for the snapshot
-  Axon Framework 4 stored for this aggregate identifier, under AF4's own key convention. Leave unset to disable
-  that lookup entirely.
-
-  AF4 records a snapshot's sequence as the sequence of the last event it includes, rather than as the completeness
-  watermark described by AddSnapshotRequest.sequence. A snapshot found this way is reported with its sequence
-  already translated into the watermark convention, so the caller handles it exactly like any other and sourcing
-  resumes at it inclusively.
-
-  Only the key and the sequence are normalised. The snapshot's name is an AF4 payload type rather than a
-  qualified name, and its version is an AF4 payload revision which is frequently empty - a caller must map both
-  itself, and can detect that it needs to by SequencedSnapshot.from_legacy_identifier.
-
-  Transitional: intended only for a context migrated from an aggregate-based context, and expected to be removed
-  once Axon Framework 4 is no longer in use. */
-  string legacy_aggregate_identifier = 3;
+  /* When set, and no snapshot was found under any query, the server additionally looks for a snapshot Axon
+  Framework 4 stored for an aggregate, as described by LegacySnapshotQuery. Leave unset to disable that lookup
+  entirely. */
+  LegacySnapshotQuery legacy_query = 3;
 }
 
 /* The response to the SourceEventsRequest. It consists either of an event (with its corresponding sequence) or a
@@ -361,7 +349,7 @@ SourceWithSnapshotRequest this response originates from. */
 message SourceWithSnapshotResponse {
   oneof result {
 
-    /* The latest snapshot found under one of the candidate snapshot keys from the request, together with the key
+    /* The latest snapshot found under one of the snapshot keys queried from the request, together with the key
     it was actually found under and its sequence. When present, it is emitted as the first message of the stream
     and is followed by events with a sequence greater than or equal to the snapshot's sequence. */
     SequencedSnapshot snapshot = 1;
@@ -376,7 +364,7 @@ message SourceWithSnapshotResponse {
 
 /* A snapshot found while handling a SourceWithSnapshotRequest or a FindLastSnapshotRequest, together with the key
 it was actually found under and its sequence - letting the caller use the sequence directly rather than deriving
-it, and letting it tell which of its candidates matched. */
+it, and letting it tell which of its queries matched. */
 message SequencedSnapshot {
 
   /* The key the snapshot was found under. */
@@ -389,10 +377,10 @@ message SequencedSnapshot {
   /* The snapshot itself. */
   Snapshot snapshot = 3;
 
-  /* True when this snapshot was found through the request's legacy_aggregate_identifier rather than under one of
-  the keys it asked for, meaning its name is an Axon Framework 4 payload type and its version an AF4 payload
-  revision, which the caller has to map itself. Never inferred from the key: a caller must branch on this field
-  rather than on whether it recognises the key it got back. */
+  /* True when this snapshot was found through the request's legacy_query rather than under one of the keys it
+  asked for, meaning its name is an Axon Framework 4 payload type and its version an AF4 payload revision, which the
+  caller has to map itself. Never inferred from the key: a caller must branch on this field rather than on whether
+  it recognises the key it got back. */
   bool from_legacy_identifier = 4;
 }
 
@@ -654,9 +642,9 @@ message GetLastSnapshotResponse {
   Snapshot snapshot = 3;
 }
 
-/* A candidate key to look up a snapshot under, together with the snapshot versions acceptable under that key -
+/* A key to look up a snapshot under, together with the snapshot versions acceptable under that key -
 used by FindLastSnapshotRequest and SourceWithSnapshotRequest to let a caller express an upcasting chain: several
-candidates it can use, ordered from least to most upcasting required, where a given name's versions may change
+queries it can use, ordered from least to most upcasting required, where a given name's versions may change
 across the chain as well as its key (e.g. after a rename).
 
 acceptable_version is matched as an unordered set, never searched for a "best" match: the server returns the
@@ -664,11 +652,11 @@ first entry it finds under this key (walking backward from the highest sequence)
 set, not whichever of several coexisting matches ranks highest in the set. A caller that genuinely needs a
 specific one of several coexisting versions to win must not rely on this list's order - pruning a key down to a
 single live entry achieves that instead. Only once every entry under this key has been checked with no match does
-the server move on to the next candidate.
+the server move on to the next query.
 
 Leave acceptable_version empty to accept any version - the server then simply returns the entry with the highest
 sequence under this key, exactly as GetLast does. */
-message SnapshotCandidate {
+message SnapshotQuery {
 
   /* The key to look up the snapshot under. */
   bytes key = 1;
@@ -677,31 +665,56 @@ message SnapshotCandidate {
   repeated string acceptable_version = 2;
 }
 
-/* The request to retrieve the snapshot with the highest sequence stored under any of several candidate keys. */
+/* A snapshot Axon Framework 4 stored for an aggregate, to look up when no SnapshotQuery yields a snapshot - used
+by FindLastSnapshotRequest and SourceWithSnapshotRequest to let a caller start from such a snapshot, for instance by
+upcasting it into its own snapshot format.
+
+AF4 stores its snapshots under the aggregate identifier alone, by its own key convention, both in a context migrated
+from an aggregate-based context and when AF4 appends snapshots to a DCB context. As aggregates of different types may
+share an identifier, entries are matched on payload type as well as revision: the server returns the first entry it
+finds under the aggregate identifier (walking backward from the highest sequence) whose payload type equals
+payload_type and whose revision is in acceptable_revision, matched as an unordered set exactly like
+SnapshotQuery.acceptable_version.
+
+AF4 records a snapshot's sequence as the sequence of the last event it includes, rather than as the completeness
+watermark described by AddSnapshotRequest.sequence. A snapshot found this way is reported with its sequence already
+translated into the watermark convention, so the caller handles it exactly like any other and sourcing resumes at it
+inclusively. Only the key and the sequence are normalised: the snapshot's name remains the AF4 payload type, and its
+version the AF4 payload revision, which is empty for a snapshot without a revision. The caller can detect such a
+snapshot by SequencedSnapshot.from_legacy_identifier.
+
+Transitional: intended only for contexts holding Axon Framework 4 snapshots, and expected to be removed once Axon
+Framework 4 is no longer in use. */
+message LegacySnapshotQuery {
+
+  /* The identifier of the aggregate the snapshot was taken of. */
+  string aggregate_identifier = 1;
+
+  /* The payload type of the snapshot, which is the class name of the AF4 aggregate. */
+  string payload_type = 2;
+
+  /* The payload revisions acceptable, where an empty string stands for a snapshot without a revision. Leave empty
+  to accept any revision. */
+  repeated string acceptable_revision = 3;
+}
+
+/* The request to retrieve the snapshot with the highest sequence stored under any of several keys. */
 message FindLastSnapshotRequest {
 
-  /* The candidates to look up the snapshot under, tried strictly in the given order - the server exhausts all
-  entries under a candidate's key looking for one whose version is in its acceptable_version set before moving to
-  the next candidate. This is not a parallel/fan-out lookup, and a later candidate is never preferred over an
+  /* The queries to look up the snapshot under, tried strictly in the given order - the server exhausts all
+  entries under a query's key looking for one whose version is in its acceptable_version set before moving to
+  the next query. This is not a parallel/fan-out lookup, and a later query is never preferred over an
   earlier one, even if the earlier one's match is a less-preferred version.
 
-  Multiple candidates exist to let a caller look up a snapshot that may have been stored under a previous naming
+  Multiple queries exist to let a caller look up a snapshot that may have been stored under a previous naming
   scheme (e.g. after an entity type was renamed), or in a previous payload version it can still make use of (e.g.
-  by upcasting), without a separate round trip per candidate. */
-  repeated SnapshotCandidate candidate = 1;
+  by upcasting), without a separate round trip per query. */
+  repeated SnapshotQuery query = 1;
 
-  /* When set, and no snapshot was found under any candidate, the server additionally looks for the snapshot Axon
-  Framework 4 stored for this aggregate identifier, under AF4's own key convention. Leave unset to disable that
-  lookup entirely.
-
-  Behaves exactly as SourceWithSnapshotRequest.legacy_aggregate_identifier: the sequence is reported already
-  translated into the convention described by AddSnapshotRequest.sequence, while the snapshot's name and version
-  remain AF4 shaped and have to be mapped by the caller, which can detect the need to by
-  SequencedSnapshot.from_legacy_identifier.
-
-  Transitional: intended only for a context migrated from an aggregate-based context, and expected to be removed
-  once Axon Framework 4 is no longer in use. */
-  string legacy_aggregate_identifier = 2;
+  /* When set, and no snapshot was found under any query, the server additionally looks for a snapshot Axon
+  Framework 4 stored for an aggregate, as described by LegacySnapshotQuery. Leave unset to disable that lookup
+  entirely. */
+  LegacySnapshotQuery legacy_query = 2;
 }
 
 /* The response to the FindLastSnapshotRequest. */
